@@ -1,0 +1,480 @@
+openapi: 3.1.0
+info:
+  # Do not change the title, if the title changes, the import paths will be broken
+  title: Api
+  version: 0.1.0
+  description: Elasticsearch Security Intelligence API
+servers:
+  - url: /api
+    description: Base API path
+tags:
+  - name: health
+    description: Health operations
+  - name: dashboard
+    description: Dashboard statistics
+  - name: logs
+    description: Security log search
+  - name: investigate
+    description: IP investigation
+  - name: threats
+    description: Threat hunting and detections
+  - name: timeline
+    description: Incident timeline
+paths:
+  /healthz:
+    get:
+      operationId: healthCheck
+      tags: [health]
+      summary: Health check
+      description: Returns server health status
+      responses:
+        "200":
+          description: Healthy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthStatus"
+
+  /dashboard/stats:
+    get:
+      operationId: getDashboardStats
+      tags: [dashboard]
+      summary: Get dashboard statistics
+      description: Returns aggregated security statistics for the dashboard
+      parameters:
+        - name: time_range
+          in: query
+          schema:
+            type: string
+            enum: [last_1h, last_6h, last_24h, last_7d, last_30d]
+            default: last_24h
+      responses:
+        "200":
+          description: Dashboard statistics
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DashboardStats"
+
+  /logs/search:
+    get:
+      operationId: searchLogs
+      tags: [logs]
+      summary: Search security logs
+      description: Search and filter security event logs
+      parameters:
+        - name: q
+          in: query
+          schema:
+            type: string
+            default: ""
+        - name: time_range
+          in: query
+          schema:
+            type: string
+            enum: [last_1h, last_6h, last_24h, last_7d, last_30d]
+            default: last_24h
+        - name: severity
+          in: query
+          schema:
+            type: ["string", "null"]
+            enum: [critical, high, medium, low, null]
+        - name: size
+          in: query
+          schema:
+            type: integer
+            default: 50
+      responses:
+        "200":
+          description: Search results
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LogSearchResult"
+
+  /investigate/{ip}:
+    get:
+      operationId: investigateIp
+      tags: [investigate]
+      summary: Investigate an IP address
+      description: Full security investigation on a specific IP address
+      parameters:
+        - name: ip
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: time_range
+          in: query
+          schema:
+            type: string
+            enum: [last_1h, last_6h, last_24h, last_7d, last_30d]
+            default: last_24h
+      responses:
+        "200":
+          description: IP investigation result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IpInvestigation"
+        "404":
+          description: IP not found
+
+  /threats/detections:
+    get:
+      operationId: getThreatDetections
+      tags: [threats]
+      summary: Get threat detections
+      description: Detect and list attack patterns and threats
+      parameters:
+        - name: pattern
+          in: query
+          schema:
+            type: string
+            enum: [brute_force, port_scan, data_exfiltration, lateral_movement, all]
+            default: all
+        - name: time_range
+          in: query
+          schema:
+            type: string
+            enum: [last_1h, last_6h, last_24h, last_7d, last_30d]
+            default: last_24h
+        - name: threshold
+          in: query
+          schema:
+            type: integer
+            default: 10
+      responses:
+        "200":
+          description: Threat detections
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ThreatDetectionsResult"
+
+  /timeline:
+    get:
+      operationId: getTimeline
+      tags: [timeline]
+      summary: Get incident timeline
+      description: Build a chronological timeline of events for a security incident
+      parameters:
+        - name: incident_time
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: window_minutes
+          in: query
+          schema:
+            type: integer
+            default: 60
+        - name: source_ip
+          in: query
+          schema:
+            type: ["string", "null"]
+        - name: username
+          in: query
+          schema:
+            type: ["string", "null"]
+      responses:
+        "200":
+          description: Incident timeline
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TimelineResult"
+
+  /alerts/top-attackers:
+    get:
+      operationId: getTopAttackers
+      tags: [dashboard]
+      summary: Get top attacking IPs
+      description: Returns the top source IPs by event count
+      parameters:
+        - name: time_range
+          in: query
+          schema:
+            type: string
+            enum: [last_1h, last_6h, last_24h, last_7d, last_30d]
+            default: last_24h
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 10
+      responses:
+        "200":
+          description: Top attackers list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/TopAttacker"
+
+  /alerts/recent:
+    get:
+      operationId: getRecentAlerts
+      tags: [dashboard]
+      summary: Get recent critical alerts
+      description: Returns the most recent high/critical security alerts
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 20
+      responses:
+        "200":
+          description: Recent alerts
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/SecurityEvent"
+
+components:
+  schemas:
+    HealthStatus:
+      type: object
+      properties:
+        status:
+          type: string
+      required:
+        - status
+
+    DashboardStats:
+      type: object
+      properties:
+        total_events:
+          type: integer
+        critical_alerts:
+          type: integer
+        unique_attackers:
+          type: integer
+        blocked_connections:
+          type: integer
+        severity_distribution:
+          type: object
+          additionalProperties:
+            type: integer
+        events_over_time:
+          type: array
+          items:
+            $ref: "#/components/schemas/TimeSeriesPoint"
+        top_attackers:
+          type: array
+          items:
+            $ref: "#/components/schemas/TopAttacker"
+        top_attack_types:
+          type: array
+          items:
+            $ref: "#/components/schemas/TypeCount"
+        top_countries:
+          type: array
+          items:
+            $ref: "#/components/schemas/CountryCount"
+      required:
+        - total_events
+        - critical_alerts
+        - unique_attackers
+        - blocked_connections
+        - severity_distribution
+        - events_over_time
+        - top_attackers
+        - top_attack_types
+        - top_countries
+
+    SecurityEvent:
+      type: object
+      properties:
+        id:
+          type: string
+        timestamp:
+          type: string
+        source_ip:
+          type: ["string", "null"]
+        destination_ip:
+          type: ["string", "null"]
+        event_type:
+          type: ["string", "null"]
+        outcome:
+          type: ["string", "null"]
+        severity:
+          type: ["string", "null"]
+        message:
+          type: ["string", "null"]
+        user:
+          type: ["string", "null"]
+        port:
+          type: ["integer", "null"]
+        country:
+          type: ["string", "null"]
+        host:
+          type: ["string", "null"]
+      required:
+        - id
+        - timestamp
+
+    LogSearchResult:
+      type: object
+      properties:
+        total:
+          type: integer
+        events:
+          type: array
+          items:
+            $ref: "#/components/schemas/SecurityEvent"
+      required:
+        - total
+        - events
+
+    IpInvestigation:
+      type: object
+      properties:
+        ip:
+          type: string
+        total_connections:
+          type: integer
+        failed_authentications:
+          type: integer
+        unique_ports:
+          type: integer
+        top_ports:
+          type: array
+          items:
+            type: integer
+        is_known_bad:
+          type: boolean
+        threat_score:
+          type: integer
+        risk_level:
+          type: string
+        risk_reasons:
+          type: array
+          items:
+            type: string
+        activity_timeline:
+          type: array
+          items:
+            $ref: "#/components/schemas/TimeSeriesPoint"
+      required:
+        - ip
+        - total_connections
+        - failed_authentications
+        - unique_ports
+        - top_ports
+        - is_known_bad
+        - threat_score
+        - risk_level
+        - risk_reasons
+        - activity_timeline
+
+    ThreatDetection:
+      type: object
+      properties:
+        pattern:
+          type: string
+        label:
+          type: string
+        confidence:
+          type: integer
+        affected_ips:
+          type: array
+          items:
+            type: string
+        total_sources:
+          type: ["integer", "null"]
+        severity:
+          type: string
+        max_attempts:
+          type: ["integer", "null"]
+        max_ports_scanned:
+          type: ["integer", "null"]
+      required:
+        - pattern
+        - label
+        - confidence
+        - affected_ips
+        - severity
+
+    ThreatDetectionsResult:
+      type: object
+      properties:
+        detections:
+          type: array
+          items:
+            $ref: "#/components/schemas/ThreatDetection"
+        total:
+          type: integer
+      required:
+        - detections
+        - total
+
+    TimelineResult:
+      type: object
+      properties:
+        total_events:
+          type: integer
+        affected_hosts:
+          type: array
+          items:
+            type: string
+        events:
+          type: array
+          items:
+            $ref: "#/components/schemas/SecurityEvent"
+      required:
+        - total_events
+        - affected_hosts
+        - events
+
+    TimeSeriesPoint:
+      type: object
+      properties:
+        time:
+          type: string
+        count:
+          type: integer
+      required:
+        - time
+        - count
+
+    TopAttacker:
+      type: object
+      properties:
+        ip:
+          type: string
+        count:
+          type: integer
+        country:
+          type: ["string", "null"]
+        risk_level:
+          type: ["string", "null"]
+      required:
+        - ip
+        - count
+
+    TypeCount:
+      type: object
+      properties:
+        type:
+          type: string
+        count:
+          type: integer
+      required:
+        - type
+        - count
+
+    CountryCount:
+      type: object
+      properties:
+        country:
+          type: string
+        count:
+          type: integer
+      required:
+        - country
+        - count

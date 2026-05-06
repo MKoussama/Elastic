@@ -1,0 +1,1253 @@
+Build a full-stack cybersecurity dashboard called "Elasticsearch Security 
+Intelligence". The project has two parts: a Python MCP backend server and 
+a React frontend dashboard.
+
+═══════════════════════════════════════════════════════
+PART 1 — PYTHON MCP BACKEND SERVER
+═══════════════════════════════════════════════════════
+
+## Project structure
+backend/
+├── src/
+│   ├── server.py
+│   ├── tools/
+│   │   ├── __init__.py
+│   │   ├── search.py
+│   │   ├── investigate.py
+│   │   ├── hunting.py
+│   │   ├── timeline.py
+│   │   └── report.py
+│   ├── es/
+│   │   ├── __init__.py
+│   │   ├── client.py
+│   │   └── queries.py
+│   ├── api/
+│   │   ├── __init__.py
+│   │   └── routes.py         ← REST API for React frontend
+│   └── models/
+│       ├── __init__.py
+│       └── schemas.py
+├── data/
+│   └── mock_generator.py
+├── tests/
+│   └── test_tools.py
+├── requirements.txt
+├── .env.example
+└── README.md
+
+## requirements.txt
+mcp>=1.0.0
+elasticsearch>=8.0.0
+pydantic>=2.0.0
+python-dotenv>=1.0.0
+pytest>=7.0.0
+pytest-asyncio>=0.21.0
+httpx>=0.24.0
+fastapi>=0.110.0
+uvicorn>=0.29.0
+faker>=24.0.0
+
+## .env.example
+ES_URL=http://localhost:9200
+ES_USERNAME=elastic
+ES_PASSWORD=changeme
+ES_API_KEY=
+ES_VERIFY_SSL=false
+INDEX_LOGS=logs-*
+INDEX_ALERTS=alerts-security-*
+INDEX_THREATS=threats-ioc-*
+API_PORT=8000
+CORS_ORIGIN=http://localhost:5173
+
+## src/models/schemas.py
+from pydantic import BaseModel
+from typing import Optional, List
+from datetime import datetime
+from enum import Enum
+
+class SeverityLevel(str, Enum):
+    CRITICAL = "critical"
+    HIGH = "high"
+    MEDIUM = "medium"
+    LOW = "low"
+
+class RiskLevel(str, Enum):
+    CRITICAL = "critical"
+    HIGH = "high"
+    MEDIUM = "medium"
+    LOW = "low"
+
+class SecurityEvent(BaseModel):
+    timestamp: datetime
+    source_ip: Optional[str] = None
+    destination_ip: Optional[str] = None
+    event_type: str
+    outcome: str
+    severity: Optional[SeverityLevel] = None
+    message: str
+    user: Optional[str] = None
+    port: Optional[int] = None
+    protocol: Optional[str] = None
+    country: Optional[str] = None
+    raw: dict = {}
+
+class ThreatScore(BaseModel):
+    ip: str
+    score: int
+    risk_level: RiskLevel
+    reasons: List[str]
+    total_connections: int
+    failed_auth: int
+    unique_ports: int
+    is_known_bad: bool
+
+class Detection(BaseModel):
+    pattern_type: str
+    confidence: float
+    affected_ips: List[str]
+    event_count: int
+    first_seen: datetime
+    last_seen: datetime
+    details: dict = {}
+
+class DashboardStats(BaseModel):
+    total_events_24h: int
+    critical_alerts: int
+    unique_attackers: int
+    blocked_connections: int
+    top_attack_types: List[dict]
+    events_over_time: List[dict]
+    severity_distribution: dict
+    top_source_countries: List[dict]
+
+class IOCMatch(BaseModel):
+    ioc_value: str
+    ioc_type: str
+    match_count: int
+    first_seen: datetime
+    last_seen: datetime
+    risk_level: RiskLevel
+    affected_hosts: List[str]
+
+class IncidentTimeline(BaseModel):
+    events: List[SecurityEvent]
+    affected_assets: List[str]
+    duration_minutes: int
+    summary: str
+    attack_phases: List[str]
+
+## src/es/client.py
+import os
+from elasticsearch import AsyncElasticsearch
+from dotenv import load_dotenv
+
+load_dotenv()
+_client = None
+
+async def get_es_client() -> AsyncElasticsearch:
+    global _client
+    if _client is None:
+        es_url = os.getenv("ES_URL", "http://localhost:9200")
+        api_key = os.getenv("ES_API_KEY")
+        username = os.getenv("ES_USERNAME", "elastic")
+        password = os.getenv("ES_PASSWORD", "changeme")
+        verify_ssl = os.getenv("ES_VERIFY_SSL", "false").lower() == "true"
+        if api_key:
+            _client = AsyncElasticsearch(
+                [es_url], api_key=api_key, verify_certs=verify_ssl
+            )
+        else:
+            _client = AsyncElasticsearch(
+                [es_url], basic_auth=(username, password), verify_certs=verify_ssl
+            )
+    return _client
+
+async def close_es_client():
+    global _client
+    if _client:
+        await _client.close()
+        _client = None
+
+## src/es/queries.py
+from typing import Optional, List
+
+TIME_RANGES = {
+    "last_1h":  "now-1h",
+    "last_6h":  "now-6h",
+    "last_24h": "now-24h",
+    "last_7d":  "now-7d",
+    "last_30d": "now-30d",
+}
+
+def build_time_filter(time_range: str) -> dict:
+    gte = TIME_RANGES.get(time_range, "now-24h")
+    return {"range": {"@timestamp": {"gte": gte, "lte": "now"}}}
+
+def build_search_query(
+    query_text: Optional[str] = None,
+    time_range: str = "last_24h",
+    severity: Optional[str] = None,
+    source_ip: Optional[str] = None,
+    must_clauses: Optional[List[dict]] = None
+) -> dict:
+    must = [build_time_filter(time_range)]
+    if query_text:
+        must.append({"query_string": {"query": query_text}})
+    if severity:
+        must.append({"term": {"event.severity": severity}})
+    if source_ip:
+        must.append({"term": {"source.ip": source_ip}})
+    if must_clauses:
+        must.extend(must_clauses)
+    return {"query": {"bool": {"must": must}}}
+
+def build_brute_force_query(time_range: str, threshold: int = 10) -> dict:
+    return {
+        "query": build_search_query(
+            query_text="event.outcome:failure AND event.category:authentication",
+            time_range=time_range
+        )["query"],
+        "aggs": {
+            "by_source_ip": {
+                "terms": {"field": "source.ip", "size": 100},
+                "aggs": {
+                    "failed_count": {"value_count": {"field": "@timestamp"}},
+                    "bucket_filter": {
+                        "bucket_selector": {
+                            "buckets_path": {"count": "failed_count"},
+                            "script": f"params.count >= {threshold}"
+                        }
+                    }
+                }
+            }
+        },
+        "size": 0
+    }
+
+def build_dashboard_stats_query(time_range: str) -> dict:
+    base = build_search_query(time_range=time_range)
+    base["aggs"] = {
+        "severity_distribution": {
+            "terms": {"field": "event.severity", "size": 10}
+        },
+        "events_over_time": {
+            "date_histogram": {
+                "field": "@timestamp",
+                "calendar_interval": "1h"
+            }
+        },
+        "top_attackers": {
+            "terms": {"field": "source.ip", "size": 10}
+        },
+        "top_attack_types": {
+            "terms": {"field": "event.type", "size": 10}
+        },
+        "top_countries": {
+            "terms": {"field": "source.geo.country_name", "size": 10}
+        }
+    }
+    base["size"] = 0
+    return base
+
+## src/tools/search.py
+from mcp.types import Tool, TextContent
+from pydantic import BaseModel
+from typing import Optional, List
+import json
+from ..es.client import get_es_client
+from ..es.queries import build_search_query
+
+SEARCH_TOOL = Tool(
+    name="search_security_logs",
+    description="Search and analyze security logs from Elasticsearch. Use for finding events, auth failures, firewall blocks, IDS alerts.",
+    inputSchema={
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "description": "Search query or KQL"},
+            "time_range": {
+                "type": "string",
+                "enum": ["last_1h","last_6h","last_24h","last_7d","last_30d"],
+                "default": "last_24h"
+            },
+            "indices": {
+                "type": "array",
+                "items": {"type": "string"},
+                "default": ["logs-*"]
+            },
+            "max_results": {"type": "integer", "default": 50},
+            "severity": {
+                "type": "string",
+                "enum": ["critical","high","medium","low"]
+            }
+        },
+        "required": ["query"]
+    }
+)
+
+async def handle_search_security_logs(arguments: dict) -> list[TextContent]:
+    try:
+        es = await get_es_client()
+        query = build_search_query(
+            query_text=arguments.get("query"),
+            time_range=arguments.get("time_range", "last_24h"),
+            severity=arguments.get("severity")
+        )
+        query["size"] = arguments.get("max_results", 50)
+        query["sort"] = [{"@timestamp": {"order": "desc"}}]
+        indices = arguments.get("indices", ["logs-*"])
+
+        response = await es.search(index=",".join(indices), body=query)
+        hits = response["hits"]["hits"]
+        total = response["hits"]["total"]["value"]
+
+        results = {
+            "total_found": total,
+            "returned": len(hits),
+            "time_range": arguments.get("time_range", "last_24h"),
+            "events": [
+                {
+                    "timestamp": h["_source"].get("@timestamp"),
+                    "source_ip": h["_source"].get("source", {}).get("ip"),
+                    "destination_ip": h["_source"].get("destination", {}).get("ip"),
+                    "event_type": h["_source"].get("event", {}).get("type"),
+                    "outcome": h["_source"].get("event", {}).get("outcome"),
+                    "severity": h["_source"].get("event", {}).get("severity"),
+                    "message": h["_source"].get("message"),
+                    "user": h["_source"].get("user", {}).get("name"),
+                    "port": h["_source"].get("destination", {}).get("port"),
+                }
+                for h in hits
+            ]
+        }
+        return [TextContent(type="text", text=json.dumps(results, indent=2, default=str))]
+    except Exception as e:
+        return [TextContent(type="text", text=json.dumps({"error": str(e)}))]
+
+## src/tools/investigate.py
+from mcp.types import Tool, TextContent
+import json
+from ..es.client import get_es_client
+from ..es.queries import build_search_query
+
+INVESTIGATE_TOOL = Tool(
+    name="investigate_ip",
+    description="Complete security investigation on a specific IP: history, threat score (0-100), ports targeted, known bad check.",
+    inputSchema={
+        "type": "object",
+        "properties": {
+            "ip_address": {"type": "string"},
+            "time_range": {
+                "type": "string",
+                "enum": ["last_1h","last_6h","last_24h","last_7d","last_30d"],
+                "default": "last_24h"
+            }
+        },
+        "required": ["ip_address"]
+    }
+)
+
+def calculate_threat_score(failed_auth, unique_ports, is_known_bad, total) -> dict:
+    score = 0
+    reasons = []
+    if failed_auth > 100:
+        score += 30
+        reasons.append(f"Very high failed auths: {failed_auth}")
+    elif failed_auth > 10:
+        score += 15
+        reasons.append(f"Elevated failed auths: {failed_auth}")
+    if unique_ports > 50:
+        score += 25
+        reasons.append(f"Port scan detected: {unique_ports} ports")
+    elif unique_ports > 20:
+        score += 10
+        reasons.append(f"Suspicious port diversity: {unique_ports} ports")
+    if is_known_bad:
+        score += 40
+        reasons.append("IP found in threat intelligence feeds")
+    if total > 1000:
+        score += 5
+        reasons.append(f"High volume: {total} connections")
+    score = min(score, 100)
+    risk = "critical" if score >= 70 else "high" if score >= 40 else "medium" if score >= 20 else "low"
+    return {"score": score, "reasons": reasons, "risk_level": risk}
+
+async def handle_investigate_ip(arguments: dict) -> list[TextContent]:
+    try:
+        ip = arguments["ip_address"]
+        time_range = arguments.get("time_range", "last_24h")
+        es = await get_es_client()
+
+        all_q = build_search_query(source_ip=ip, time_range=time_range)
+        all_q["size"] = 0
+        all_q["aggs"] = {
+            "failed_auth": {
+                "filter": {"term": {"event.outcome": "failure"}},
+            },
+            "unique_ports": {
+                "cardinality": {"field": "destination.port"}
+            },
+            "events_over_time": {
+                "date_histogram": {"field": "@timestamp", "calendar_interval": "1h"}
+            },
+            "targeted_ports": {
+                "terms": {"field": "destination.port", "size": 20}
+            }
+        }
+        res = await es.search(index="logs-*,alerts-security-*", body=all_q)
+        total = res["hits"]["total"]["value"]
+        aggs = res["aggregations"]
+        failed_auth = aggs["failed_auth"]["doc_count"]
+        unique_ports = aggs["unique_ports"]["value"]
+
+        ioc_q = build_search_query(
+            must_clauses=[{"term": {"threat.indicator.ip": ip}}],
+            time_range="last_30d"
+        )
+        ioc_res = await es.search(index="threats-ioc-*", body=ioc_q)
+        is_known_bad = ioc_res["hits"]["total"]["value"] > 0
+
+        threat = calculate_threat_score(failed_auth, unique_ports, is_known_bad, total)
+
+        result = {
+            "ip": ip,
+            "time_range": time_range,
+            "total_connections": total,
+            "failed_authentications": failed_auth,
+            "unique_ports_targeted": unique_ports,
+            "top_ports": [
+                b["key"] for b in aggs["targeted_ports"]["buckets"]
+            ],
+            "is_known_bad_ip": is_known_bad,
+            "threat_score": threat["score"],
+            "risk_level": threat["risk_level"],
+            "risk_reasons": threat["reasons"],
+            "activity_timeline": [
+                {"time": b["key_as_string"], "count": b["doc_count"]}
+                for b in aggs["events_over_time"]["buckets"]
+            ]
+        }
+        return [TextContent(type="text", text=json.dumps(result, indent=2, default=str))]
+    except Exception as e:
+        return [TextContent(type="text", text=json.dumps({"error": str(e)}))]
+
+## src/tools/hunting.py
+from mcp.types import Tool, TextContent
+import json
+from ..es.client import get_es_client
+from ..es.queries import build_search_query, build_brute_force_query
+
+HUNT_TOOL = Tool(
+    name="hunt_threats",
+    description="Threat hunting: detect attack patterns like brute force, port scan, data exfiltration, lateral movement. Search for IOCs.",
+    inputSchema={
+        "type": "object",
+        "properties": {
+            "pattern_type": {
+                "type": "string",
+                "enum": ["brute_force","port_scan","data_exfiltration","lateral_movement","all"]
+            },
+            "time_range": {
+                "type": "string",
+                "enum": ["last_1h","last_6h","last_24h","last_7d","last_30d"],
+                "default": "last_24h"
+            },
+            "threshold": {"type": "integer", "default": 10}
+        },
+        "required": ["pattern_type"]
+    }
+)
+
+async def handle_hunt_threats(arguments: dict) -> list[TextContent]:
+    try:
+        pattern = arguments["pattern_type"]
+        time_range = arguments.get("time_range", "last_24h")
+        threshold = arguments.get("threshold", 10)
+        es = await get_es_client()
+        detections = []
+
+        if pattern in ("brute_force", "all"):
+            q = build_brute_force_query(time_range, threshold)
+            res = await es.search(index="logs-auth-*,logs-*", body=q)
+            buckets = res["aggregations"]["by_source_ip"]["buckets"]
+            if buckets:
+                detections.append({
+                    "pattern": "brute_force",
+                    "confidence": min(len(buckets) * 10, 100),
+                    "affected_ips": [b["key"] for b in buckets[:10]],
+                    "total_sources": len(buckets),
+                    "max_attempts": max(b["doc_count"] for b in buckets)
+                })
+
+        if pattern in ("port_scan", "all"):
+            q = build_search_query(time_range=time_range)
+            q["aggs"] = {
+                "port_scanners": {
+                    "terms": {"field": "source.ip", "size": 100},
+                    "aggs": {
+                        "unique_ports": {"cardinality": {"field": "destination.port"}},
+                        "port_filter": {
+                            "bucket_selector": {
+                                "buckets_path": {"ports": "unique_ports"},
+                                "script": f"params.ports >= {threshold * 2}"
+                            }
+                        }
+                    }
+                }
+            }
+            q["size"] = 0
+            res = await es.search(index="logs-firewall-*,logs-*", body=q)
+            buckets = res["aggregations"]["port_scanners"]["buckets"]
+            if buckets:
+                detections.append({
+                    "pattern": "port_scan",
+                    "confidence": min(len(buckets) * 15, 100),
+                    "affected_ips": [b["key"] for b in buckets[:10]],
+                    "max_ports_scanned": max(b["unique_ports"]["value"] for b in buckets)
+                })
+
+        return [TextContent(type="text", text=json.dumps({
+            "detections_found": len(detections),
+            "time_range": time_range,
+            "detections": detections
+        }, indent=2, default=str))]
+    except Exception as e:
+        return [TextContent(type="text", text=json.dumps({"error": str(e)}))]
+
+## src/tools/timeline.py
+from mcp.types import Tool, TextContent
+import json
+from ..es.client import get_es_client
+from ..es.queries import build_search_query
+
+TIMELINE_TOOL = Tool(
+    name="build_incident_timeline",
+    description="Build chronological timeline of a security incident. Correlates events around a specific time, IP or user.",
+    inputSchema={
+        "type": "object",
+        "properties": {
+            "incident_time": {"type": "string", "description": "ISO datetime of the incident"},
+            "window_minutes": {"type": "integer", "default": 60},
+            "source_ip": {"type": "string"},
+            "username": {"type": "string"}
+        },
+        "required": ["incident_time"]
+    }
+)
+
+async def handle_build_incident_timeline(arguments: dict) -> list[TextContent]:
+    try:
+        incident_time = arguments["incident_time"]
+        window = arguments.get("window_minutes", 60)
+        ip = arguments.get("source_ip")
+        user = arguments.get("username")
+        es = await get_es_client()
+
+        must = [{
+            "range": {
+                "@timestamp": {
+                    "gte": f"{incident_time}||-{window}m",
+                    "lte": f"{incident_time}||+{window}m"
+                }
+            }
+        }]
+        if ip:
+            must.append({"term": {"source.ip": ip}})
+        if user:
+            must.append({"term": {"user.name": user}})
+
+        query = {
+            "query": {"bool": {"must": must}},
+            "sort": [{"@timestamp": {"order": "asc"}}],
+            "size": 200,
+            "aggs": {
+                "affected_hosts": {"terms": {"field": "host.name", "size": 20}},
+                "event_types": {"terms": {"field": "event.type", "size": 20}}
+            }
+        }
+
+        res = await es.search(index="logs-*,alerts-security-*", body=query)
+        hits = res["hits"]["hits"]
+
+        events = [
+            {
+                "timestamp": h["_source"].get("@timestamp"),
+                "source_ip": h["_source"].get("source", {}).get("ip"),
+                "event_type": h["_source"].get("event", {}).get("type"),
+                "outcome": h["_source"].get("event", {}).get("outcome"),
+                "severity": h["_source"].get("event", {}).get("severity"),
+                "message": h["_source"].get("message"),
+                "host": h["_source"].get("host", {}).get("name"),
+                "user": h["_source"].get("user", {}).get("name"),
+            }
+            for h in hits
+        ]
+
+        return [TextContent(type="text", text=json.dumps({
+            "incident_time": incident_time,
+            "window_minutes": window,
+            "total_events": len(events),
+            "affected_hosts": [b["key"] for b in res["aggregations"]["affected_hosts"]["buckets"]],
+            "event_types_seen": [b["key"] for b in res["aggregations"]["event_types"]["buckets"]],
+            "timeline": events
+        }, indent=2, default=str))]
+    except Exception as e:
+        return [TextContent(type="text", text=json.dumps({"error": str(e)}))]
+
+## src/tools/report.py
+from mcp.types import Tool, TextContent
+import json
+from ..es.client import get_es_client
+from ..es.queries import build_dashboard_stats_query, build_search_query
+
+REPORT_TOOL = Tool(
+    name="generate_security_report",
+    description="Generate security reports with aggregations: daily summary, threat overview, top attackers, critical events stats.",
+    inputSchema={
+        "type": "object",
+        "properties": {
+            "report_type": {
+                "type": "string",
+                "enum": ["daily_summary","threat_overview","top_attackers","critical_events"]
+            },
+            "time_range": {
+                "type": "string",
+                "enum": ["last_1h","last_6h","last_24h","last_7d","last_30d"],
+                "default": "last_24h"
+            }
+        },
+        "required": ["report_type"]
+    }
+)
+
+async def handle_generate_security_report(arguments: dict) -> list[TextContent]:
+    try:
+        report_type = arguments["report_type"]
+        time_range = arguments.get("time_range", "last_24h")
+        es = await get_es_client()
+        query = build_dashboard_stats_query(time_range)
+
+        res = await es.search(index="logs-*,alerts-security-*", body=query)
+        aggs = res["aggregations"]
+        total = res["hits"]["total"]["value"]
+
+        report = {
+            "report_type": report_type,
+            "time_range": time_range,
+            "total_events": total,
+            "severity_distribution": {
+                b["key"]: b["doc_count"]
+                for b in aggs["severity_distribution"]["buckets"]
+            },
+            "top_attackers": [
+                {"ip": b["key"], "event_count": b["doc_count"]}
+                for b in aggs["top_attackers"]["buckets"]
+            ],
+            "top_attack_types": [
+                {"type": b["key"], "count": b["doc_count"]}
+                for b in aggs["top_attack_types"]["buckets"]
+            ],
+            "top_countries": [
+                {"country": b["key"], "count": b["doc_count"]}
+                for b in aggs["top_countries"]["buckets"]
+            ],
+            "events_over_time": [
+                {"time": b["key_as_string"], "count": b["doc_count"]}
+                for b in aggs["events_over_time"]["buckets"]
+            ]
+        }
+        return [TextContent(type="text", text=json.dumps(report, indent=2, default=str))]
+    except Exception as e:
+        return [TextContent(type="text", text=json.dumps({"error": str(e)}))]
+
+## src/api/routes.py — FastAPI REST API for React frontend
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+import os, json
+from dotenv import load_dotenv
+from ..es.client import get_es_client
+from ..es.queries import build_search_query, build_dashboard_stats_query, build_brute_force_query
+from ..tools.investigate import calculate_threat_score
+
+load_dotenv()
+app = FastAPI(title="Elasticsearch Security Intelligence API", version="1.0.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[os.getenv("CORS_ORIGIN", "http://localhost:5173")],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+@app.get("/api/health")
+async def health():
+    return {"status": "ok", "service": "elasticsearch-security-intelligence"}
+
+@app.get("/api/dashboard/stats")
+async def get_dashboard_stats(time_range: str = "last_24h"):
+    es = await get_es_client()
+    query = build_dashboard_stats_query(time_range)
+    res = await es.search(index="logs-*,alerts-security-*", body=query)
+    aggs = res["aggregations"]
+    return {
+        "total_events": res["hits"]["total"]["value"],
+        "severity_distribution": {
+            b["key"]: b["doc_count"] for b in aggs["severity_distribution"]["buckets"]
+        },
+        "events_over_time": [
+            {"time": b["key_as_string"], "count": b["doc_count"]}
+            for b in aggs["events_over_time"]["buckets"]
+        ],
+        "top_attackers": [
+            {"ip": b["key"], "count": b["doc_count"]}
+            for b in aggs["top_attackers"]["buckets"]
+        ],
+        "top_attack_types": [
+            {"type": b["key"], "count": b["doc_count"]}
+            for b in aggs["top_attack_types"]["buckets"]
+        ],
+        "top_countries": [
+            {"country": b["key"], "count": b["doc_count"]}
+            for b in aggs["top_countries"]["buckets"]
+        ]
+    }
+
+@app.get("/api/logs/search")
+async def search_logs(
+    q: str = "",
+    time_range: str = "last_24h",
+    severity: str = None,
+    size: int = 50
+):
+    es = await get_es_client()
+    query = build_search_query(query_text=q, time_range=time_range, severity=severity)
+    query["size"] = size
+    query["sort"] = [{"@timestamp": {"order": "desc"}}]
+    res = await es.search(index="logs-*,alerts-security-*", body=query)
+    return {
+        "total": res["hits"]["total"]["value"],
+        "events": [
+            {
+                "id": h["_id"],
+                "timestamp": h["_source"].get("@timestamp"),
+                "source_ip": h["_source"].get("source", {}).get("ip"),
+                "destination_ip": h["_source"].get("destination", {}).get("ip"),
+                "event_type": h["_source"].get("event", {}).get("type"),
+                "outcome": h["_source"].get("event", {}).get("outcome"),
+                "severity": h["_source"].get("event", {}).get("severity"),
+                "message": h["_source"].get("message"),
+                "user": h["_source"].get("user", {}).get("name"),
+                "port": h["_source"].get("destination", {}).get("port"),
+                "country": h["_source"].get("source", {}).get("geo", {}).get("country_name"),
+            }
+            for h in res["hits"]["hits"]
+        ]
+    }
+
+@app.get("/api/investigate/{ip}")
+async def investigate_ip(ip: str, time_range: str = "last_24h"):
+    es = await get_es_client()
+    q = build_search_query(source_ip=ip, time_range=time_range)
+    q["size"] = 0
+    q["aggs"] = {
+        "failed_auth": {"filter": {"term": {"event.outcome": "failure"}}},
+        "unique_ports": {"cardinality": {"field": "destination.port"}},
+        "targeted_ports": {"terms": {"field": "destination.port", "size": 20}},
+        "events_over_time": {
+            "date_histogram": {"field": "@timestamp", "calendar_interval": "1h"}
+        }
+    }
+    res = await es.search(index="logs-*", body=q)
+    total = res["hits"]["total"]["value"]
+    aggs = res["aggregations"]
+    failed_auth = aggs["failed_auth"]["doc_count"]
+    unique_ports = aggs["unique_ports"]["value"]
+    ioc_q = build_search_query(
+        must_clauses=[{"term": {"threat.indicator.ip": ip}}],
+        time_range="last_30d"
+    )
+    ioc_res = await es.search(index="threats-ioc-*", body=ioc_q)
+    is_known_bad = ioc_res["hits"]["total"]["value"] > 0
+    threat = calculate_threat_score(failed_auth, unique_ports, is_known_bad, total)
+    return {
+        "ip": ip,
+        "total_connections": total,
+        "failed_authentications": failed_auth,
+        "unique_ports": unique_ports,
+        "top_ports": [b["key"] for b in aggs["targeted_ports"]["buckets"]],
+        "is_known_bad": is_known_bad,
+        "threat_score": threat["score"],
+        "risk_level": threat["risk_level"],
+        "risk_reasons": threat["reasons"],
+        "activity_timeline": [
+            {"time": b["key_as_string"], "count": b["doc_count"]}
+            for b in aggs["events_over_time"]["buckets"]
+        ]
+    }
+
+@app.get("/api/threats/detections")
+async def detect_threats(
+    pattern: str = "all",
+    time_range: str = "last_24h",
+    threshold: int = 10
+):
+    es = await get_es_client()
+    detections = []
+    if pattern in ("brute_force", "all"):
+        q = build_brute_force_query(time_range, threshold)
+        res = await es.search(index="logs-*", body=q)
+        buckets = res["aggregations"]["by_source_ip"]["buckets"]
+        if buckets:
+            detections.append({
+                "pattern": "brute_force",
+                "label": "Brute Force Attack",
+                "confidence": min(len(buckets) * 10, 100),
+                "affected_ips": [b["key"] for b in buckets[:10]],
+                "total_sources": len(buckets),
+                "severity": "high"
+            })
+    return {"detections": detections, "total": len(detections)}
+
+@app.get("/api/timeline")
+async def get_timeline(
+    incident_time: str,
+    window_minutes: int = 60,
+    source_ip: str = None,
+    username: str = None
+):
+    es = await get_es_client()
+    must = [{
+        "range": {
+            "@timestamp": {
+                "gte": f"{incident_time}||-{window_minutes}m",
+                "lte": f"{incident_time}||+{window_minutes}m"
+            }
+        }
+    }]
+    if source_ip:
+        must.append({"term": {"source.ip": source_ip}})
+    if username:
+        must.append({"term": {"user.name": username}})
+    query = {
+        "query": {"bool": {"must": must}},
+        "sort": [{"@timestamp": {"order": "asc"}}],
+        "size": 200,
+        "aggs": {
+            "affected_hosts": {"terms": {"field": "host.name", "size": 20}}
+        }
+    }
+    res = await es.search(index="logs-*,alerts-security-*", body=query)
+    return {
+        "total_events": res["hits"]["total"]["value"],
+        "affected_hosts": [b["key"] for b in res["aggregations"]["affected_hosts"]["buckets"]],
+        "events": [
+            {
+                "timestamp": h["_source"].get("@timestamp"),
+                "source_ip": h["_source"].get("source", {}).get("ip"),
+                "event_type": h["_source"].get("event", {}).get("type"),
+                "outcome": h["_source"].get("event", {}).get("outcome"),
+                "severity": h["_source"].get("event", {}).get("severity"),
+                "message": h["_source"].get("message"),
+                "host": h["_source"].get("host", {}).get("name"),
+            }
+            for h in res["hits"]["hits"]
+        ]
+    }
+
+## src/server.py — MCP server entry point
+import asyncio
+from mcp.server import Server
+from mcp.server.stdio import stdio_server
+from mcp.types import ListToolsRequest, CallToolRequest
+
+from .tools.search import SEARCH_TOOL, handle_search_security_logs
+from .tools.investigate import INVESTIGATE_TOOL, handle_investigate_ip
+from .tools.hunting import HUNT_TOOL, handle_hunt_threats
+from .tools.timeline import TIMELINE_TOOL, handle_build_incident_timeline
+from .tools.report import REPORT_TOOL, handle_generate_security_report
+from .es.client import close_es_client
+
+server = Server("elasticsearch-security-intelligence")
+
+TOOLS = {
+    "search_security_logs": (SEARCH_TOOL, handle_search_security_logs),
+    "investigate_ip": (INVESTIGATE_TOOL, handle_investigate_ip),
+    "hunt_threats": (HUNT_TOOL, handle_hunt_threats),
+    "build_incident_timeline": (TIMELINE_TOOL, handle_build_incident_timeline),
+    "generate_security_report": (REPORT_TOOL, handle_generate_security_report),
+}
+
+@server.list_tools()
+async def list_tools():
+    return [tool for tool, _ in TOOLS.values()]
+
+@server.call_tool()
+async def call_tool(name: str, arguments: dict):
+    if name not in TOOLS:
+        raise ValueError(f"Unknown tool: {name}")
+    _, handler = TOOLS[name]
+    return await handler(arguments)
+
+async def main():
+    async with stdio_server() as streams:
+        await server.run(streams[0], streams[1], server.create_initialization_options())
+
+if __name__ == "__main__":
+    asyncio.run(main())
+
+## data/mock_generator.py — Generate realistic security test data
+import asyncio, random
+from datetime import datetime, timedelta
+from faker import Faker
+from elasticsearch import AsyncElasticsearch
+
+fake = Faker()
+
+ATTACK_IPS = ["185.220.101.45","45.33.32.156","198.199.88.32","103.21.244.0","91.108.4.0"]
+LEGIT_IPS = [fake.ipv4_private() for _ in range(20)]
+USERS = ["admin","root","ubuntu","user1","john.doe","service_account","api_user"]
+EVENT_TYPES = ["authentication","network","intrusion","malware","policy"]
+SEVERITIES = ["critical","high","medium","low"]
+
+async def generate_mock_data(es_url="http://localhost:9200", count=5000):
+    es = AsyncElasticsearch([es_url])
+    print(f"Generating {count} security events...")
+    
+    for i in range(count):
+        is_attack = random.random() < 0.3
+        source_ip = random.choice(ATTACK_IPS) if is_attack else random.choice(LEGIT_IPS)
+        outcome = "failure" if (is_attack and random.random() < 0.8) else random.choice(["success","failure"])
+        severity = random.choice(["critical","high"]) if is_attack else random.choice(SEVERITIES)
+        ts = datetime.utcnow() - timedelta(minutes=random.randint(0, 10080))
+
+        doc = {
+            "@timestamp": ts.isoformat() + "Z",
+            "source": {
+                "ip": source_ip,
+                "geo": {"country_name": fake.country(), "city_name": fake.city()}
+            },
+            "destination": {
+                "ip": fake.ipv4_private(),
+                "port": random.choice([22,80,443,3389,5432,8080,8443]) if not is_attack else random.randint(1,65535)
+            },
+            "event": {
+                "type": random.choice(EVENT_TYPES),
+                "outcome": outcome,
+                "severity": severity,
+                "category": "authentication" if "auth" in random.choice(EVENT_TYPES) else "network"
+            },
+            "user": {"name": random.choice(USERS)},
+            "host": {"name": f"server-{random.randint(1,20):02d}"},
+            "message": f"{'Failed' if outcome=='failure' else 'Successful'} {random.choice(EVENT_TYPES)} attempt from {source_ip}",
+            "network": {"protocol": random.choice(["tcp","udp","icmp"])}
+        }
+        index = f"logs-auth-2024.{random.randint(1,12):02d}" if is_attack else "logs-firewall-2024.01"
+        await es.index(index=index, body=doc)
+
+        if is_attack and random.random() < 0.1:
+            alert = {
+                "@timestamp": ts.isoformat() + "Z",
+                "source": {"ip": source_ip},
+                "event": {"type": "alert", "severity": "high", "outcome": "detected"},
+                "rule": {"name": "Suspicious activity detected", "id": f"RULE-{random.randint(1000,9999)}"},
+                "message": f"Security alert: suspicious activity from {source_ip}"
+            }
+            await es.index(index="alerts-security-2024.01", body=alert)
+
+    await es.close()
+    print("Mock data generation complete!")
+
+if __name__ == "__main__":
+    asyncio.run(generate_mock_data())
+
+═══════════════════════════════════════════════════════
+PART 2 — REACT FRONTEND DASHBOARD
+═══════════════════════════════════════════════════════
+
+## Project structure
+frontend/
+├── src/
+│   ├── components/
+│   │   ├── layout/
+│   │   │   ├── Sidebar.tsx
+│   │   │   ├── TopBar.tsx
+│   │   │   └── Layout.tsx
+│   │   ├── ui/
+│   │   │   ├── Card.tsx
+│   │   │   ├── Badge.tsx
+│   │   │   ├── StatCard.tsx
+│   │   │   ├── Spinner.tsx
+│   │   │   └── ThreatScoreMeter.tsx
+│   │   └── charts/
+│   │       ├── EventsTimelineChart.tsx
+│   │       ├── SeverityDonutChart.tsx
+│   │       └── TopAttackersChart.tsx
+│   ├── pages/
+│   │   ├── Dashboard.tsx
+│   │   ├── LogSearch.tsx
+│   │   ├── IPInvestigator.tsx
+│   │   ├── ThreatHunting.tsx
+│   │   ├── IncidentTimeline.tsx
+│   │   └── Reports.tsx
+│   ├── api/
+│   │   └── security.ts
+│   ├── types/
+│   │   └── index.ts
+│   ├── App.tsx
+│   └── main.tsx
+├── package.json
+├── tailwind.config.js
+└── vite.config.ts
+
+## Design System — Dark Cybersecurity Theme
+Colors:
+  bg-base: #0a0e1a
+  bg-surface: #111827
+  bg-card: rgba(17, 24, 39, 0.85)
+  border: #1f2937
+  accent-cyan: #00d4ff
+  accent-cyan-dim: rgba(0, 212, 255, 0.1)
+  success: #10b981
+  warning: #f59e0b
+  danger: #ef4444
+  critical: #dc2626
+  text-primary: #f9fafb
+  text-muted: #9ca3af
+
+All cards must have:
+  - background: rgba(17,24,39,0.85)
+  - border: 1px solid rgba(255,255,255,0.07)
+  - backdrop-filter: blur(12px)
+  - border-radius: 12px
+  - box-shadow: 0 4px 24px rgba(0,0,0,0.4)
+  On hover: border-color shifts to rgba(0,212,255,0.3), subtle cyan glow
+
+Font: 'Inter' for UI, 'JetBrains Mono' for IP addresses, timestamps, code
+
+## Sidebar navigation items:
+- Dashboard (LayoutDashboard icon) → /
+- Log Search (Search icon) → /logs
+- IP Investigator (Shield icon) → /investigate
+- Threat Hunting (Target icon) → /hunting
+- Incident Timeline (GitBranch icon) → /timeline
+- Reports (BarChart2 icon) → /reports
+
+Sidebar should be dark (#0d1117), 240px wide, with cyan active state glow.
+Show a logo at top: a shield icon with "SecIntel" text in cyan.
+
+## src/types/index.ts
+export interface SecurityEvent {
+  id: string
+  timestamp: string
+  source_ip: string | null
+  destination_ip: string | null
+  event_type: string
+  outcome: 'success' | 'failure' | 'unknown'
+  severity: 'critical' | 'high' | 'medium' | 'low'
+  message: string
+  user: string | null
+  port: number | null
+  country: string | null
+}
+
+export interface ThreatInvestigation {
+  ip: string
+  total_connections: number
+  failed_authentications: number
+  unique_ports: number
+  top_ports: number[]
+  is_known_bad: boolean
+  threat_score: number
+  risk_level: 'critical' | 'high' | 'medium' | 'low'
+  risk_reasons: string[]
+  activity_timeline: { time: string; count: number }[]
+}
+
+export interface DashboardStats {
+  total_events: number
+  severity_distribution: Record<string, number>
+  events_over_time: { time: string; count: number }[]
+  top_attackers: { ip: string; count: number }[]
+  top_attack_types: { type: string; count: number }[]
+  top_countries: { country: string; count: number }[]
+}
+
+export interface Detection {
+  pattern: string
+  label: string
+  confidence: number
+  affected_ips: string[]
+  total_sources: number
+  severity: string
+}
+
+## src/api/security.ts
+import axios from 'axios'
+import { DashboardStats, SecurityEvent, ThreatInvestigation, Detection } from '../types'
+
+const api = axios.create({
+  baseURL: import.meta.env.VITE_API_URL || 'http://localhost:8000',
+  timeout: 15000,
+})
+
+export const securityApi = {
+  getDashboardStats: (timeRange = 'last_24h') =>
+    api.get<DashboardStats>(`/api/dashboard/stats?time_range=${timeRange}`),
+
+  searchLogs: (params: {
+    q?: string; time_range?: string; severity?: string; size?: number
+  }) => api.get<{ total: number; events: SecurityEvent[] }>('/api/logs/search', { params }),
+
+  investigateIP: (ip: string, timeRange = 'last_24h') =>
+    api.get<ThreatInvestigation>(`/api/investigate/${ip}?time_range=${timeRange}`),
+
+  detectThreats: (pattern = 'all', timeRange = 'last_24h', threshold = 10) =>
+    api.get<{ detections: Detection[]; total: number }>(
+      `/api/threats/detections?pattern=${pattern}&time_range=${timeRange}&threshold=${threshold}`
+    ),
+
+  getTimeline: (params: {
+    incident_time: string; window_minutes?: number; source_ip?: string
+  }) => api.get('/api/timeline', { params }),
+}
+
+## pages/Dashboard.tsx requirements:
+- Top row: 4 StatCards showing total events, critical alerts count, unique attackers, 
+  blocked connections — each with icon, number, trend arrow, and subtle color accent
+- Middle: Area chart (Recharts AreaChart) of events over time with cyan gradient fill
+- Bottom left: Donut chart of severity distribution (critical=red, high=orange, 
+  medium=yellow, low=green)
+- Bottom right: Horizontal bar chart of top 10 attackers by event count
+- Time range selector (1h / 6h / 24h / 7d / 30d) as pill buttons in top right
+- Auto-refresh every 30 seconds
+- Loading skeleton state while data loads
+
+## pages/LogSearch.tsx requirements:
+- Search bar with magnifying glass icon, full width, dark input style
+- Filters row: time range dropdown, severity multi-select, index selector
+- Results table with columns: Timestamp, Source IP, Destination IP, Event Type, 
+  Outcome (colored badge), Severity (colored badge), Message, User
+- Table rows: alternating dark backgrounds, hover highlight in cyan tint
+- Pagination (50 results per page)
+- Export button (downloads results as JSON)
+- Real-time search on typing (debounced 500ms)
+- Outcome badges: success=green, failure=red, unknown=gray
+- Severity badges: critical=red with pulse animation, high=orange, medium=yellow, low=blue
+
+## pages/IPInvestigator.tsx requirements:
+- Large search bar at top: "Enter IP address to investigate..."
+- After search, show results in 3 sections:
+  1. THREAT SCORE PANEL: Big circular meter (0-100) with color gradient 
+     (green→yellow→orange→red). Show risk level label. List risk reasons below.
+  2. CONNECTION STATS: 4 metric cards (total connections, failed auth, unique ports, 
+     known bad IP indicator)
+  3. ACTIVITY TIMELINE: Line chart (Recharts) of connections over time
+- If is_known_bad = true: show red warning banner "⚠ IP found in threat intelligence feeds"
+- Threat score colors: 0-30 green, 31-60 yellow, 61-80 orange, 81-100 red with pulse
+
+## pages/ThreatHunting.tsx requirements:
+- Pattern selector cards at top (Brute Force, Port Scan, Data Exfiltration, 
+  Lateral Movement) — each as a clickable card with icon and description
+- Threshold slider and time range selector
+- Results: Detection cards showing confidence bar, affected IPs list, severity badge
+- Empty state: "No threats detected" with green shield icon
+
+## pages/IncidentTimeline.tsx requirements:
+- Input form: incident datetime picker, window minutes slider, optional IP and user fields
+- Timeline visualization: vertical timeline with dots colored by severity
+- Each event: timestamp (monospace), source IP, event type badge, outcome, message
+- Affected hosts summary at top
+- Filter by severity on the timeline
+
+## pages/Reports.tsx requirements:
+- Report type selector: Daily Summary, Threat Overview, Top Attackers, Critical Events
+- Generate button triggers API call
+- Report rendered as styled cards with charts and tables
+- Export as JSON button
+
+## Additional requirements:
+- Add smooth page transitions (opacity fade)
+- Add a global notification toast for errors (red) and successes (green)
+- TopBar shows: current date/time (updates every second), connection status indicator 
+  (green dot = ES connected, red = disconnected), search shortcut (Ctrl+K focuses log search)
+- Mobile responsive: sidebar collapses to bottom nav on mobile
+- All empty states should have meaningful icons and helpful messages
+- All error states show friendly error with retry button
+- Use React Query for all data fetching with 30s stale time
+- Environment variable VITE_API_URL for backend URL
+
+## tailwind.config.js — extend with custom colors:
+module.exports = {
+  content: ['./src/**/*.{ts,tsx}'],
+  theme: {
+    extend: {
+      colors: {
+        'cyber-bg': '#0a0e1a',
+        'cyber-surface': '#111827',
+        'cyber-border': '#1f2937',
+        'cyber-cyan': '#00d4ff',
+        'cyber-cyan-dim': 'rgba(0,212,255,0.1)',
+      },
+      fontFamily: {
+        mono: ['JetBrains Mono', 'monospace'],
+      },
+    },
+  },
+}
+
+═══════════════════════════════════════════════════════
+PART 3 — LAUNCH CONFIGURATION
+═══════════════════════════════════════════════════════
+
+## Root level files
+
+Create a root docker-compose.yml:
+services:
+  elasticsearch:
+    image: elasticsearch:8.12.0
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+    ports:
+      - "9200:9200"
+    volumes:
+      - es_data:/usr/share/elasticsearch/data
+
+  kibana:
+    image: kibana:8.12.0
+    ports:
+      - "5601:5601"
+    environment:
+      - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
+    depends_on:
+      - elasticsearch
+
+volumes:
+  es_data:
+
+Create a root start.sh:
+#!/bin/bash
+echo "Starting Elasticsearch..."
+docker-compose up -d elasticsearch
+echo "Waiting for ES to be ready..."
+sleep 30
+echo "Generating mock data..."
+cd backend && python -m data.mock_generator
+echo "Starting backend API..."
+uvicorn src.api.routes:app --host 0.0.0.0 --port 8000 --reload &
+echo "Starting frontend..."
+cd ../frontend && npm run dev
+
+Create a README.md with:
+- Project overview
+- Prerequisites: Docker, Python 3.11+, Node 18+
+- Setup steps: clone, copy .env, docker-compose up, pip install, npm install, 
+  generate mock data, start backend, start frontend
+- All API endpoints documented
+- MCP server configuration for Claude Desktop (show the JSON config block)
+- Screenshots section placeholder
+- Architecture diagram description
+
+Build everything completely with all files, no placeholders, 
+no TODO comments — production-ready code throughout.
